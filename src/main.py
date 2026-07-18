@@ -199,9 +199,10 @@ async def main() -> None:
     dp = Dispatcher()
     
     # Подключаем все роутеры
-    dp.include_router(common.router)   # /start, /help, отмена
-    dp.include_router(client.router)   # Запись, мои записи
     dp.include_router(admin.router)    # Админ-меню, управление слотами
+    dp.include_router(client.router)   # Запись, мои записи
+    dp.include_router(common.router)   # /start, /help, отмена
+
     
     # Устанавливаем команды
     await set_commands(bot)

@@ -67,7 +67,7 @@ async def cmd_stats(message: types.Message):
 
 
 # ============================================================
-# АДМИН-МЕНЮ (кнопки) - ИСПРАВЛЕНО
+# АДМИН-МЕНЮ (кнопки)
 # ============================================================
 
 @router.message(F.text.contains("Все записи"))
@@ -245,7 +245,11 @@ async def admin_show_slots(callback: types.CallbackQuery):
         await callback.answer()
         return
     
-    text = f"📅 **{date_str}**\n\n🟢 — свободно | 🔴 — занято | ⚪ — отключено | ⏳ — ожидает\n\n"
+    # Проверяем, есть ли неподтверждённые слоты на эту дату
+    has_pending = any(not slot['is_confirmed'] for slot in slots)
+    
+    text = f"📅 **{date_str}**\n\n"
+    text += "🟢 — свободно | 🔴 — занято | ⚪ — отключено | ⏳ — ожидает\n\n"
     
     for slot in slots:
         time = slot['time']
@@ -266,10 +270,24 @@ async def admin_show_slots(callback: types.CallbackQuery):
     
     # Строим клавиатуру с кнопками управления
     buttons = []
+    
+    # Если есть неподтверждённые слоты — добавляем кнопку "Подтвердить все"
+    if has_pending:
+        buttons.append([InlineKeyboardButton(
+            text=f"✅ Подтвердить все слоты на {date_str}",
+            callback_data=f"confirm_day_{date_str}"
+        )])
+    
     for slot in slots:
         time = slot['time']
         
-        if slot['is_confirmed']:
+        if not slot['is_confirmed']:
+            # Неподтверждённый слот — добавляем кнопку "Подтвердить"
+            buttons.append([InlineKeyboardButton(
+                text=f"⏳ {time} — Подтвердить",
+                callback_data=f"confirm_slot_{date_str}_{time}"
+            )])
+        elif slot['is_confirmed']:
             if slot['is_active']:
                 booking = has_booking_on_slot(date_str, time)
                 if booking:
@@ -287,11 +305,6 @@ async def admin_show_slots(callback: types.CallbackQuery):
                     text=f"⚪ {time} — Включить",
                     callback_data=f"slot_toggle_{date_str}_{time}"
                 )])
-        else:
-            buttons.append([InlineKeyboardButton(
-                text=f"⏳ {time} — ожидает",
-                callback_data=f"slot_pending_{date_str}_{time}"
-            )])
     
     buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_slots_menu")])
     
@@ -302,6 +315,108 @@ async def admin_show_slots(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@router.callback_query(lambda c: c.data and c.data.startswith("confirm_day_"))
+async def admin_confirm_day_slots(callback: types.CallbackQuery):
+    """Подтверждает все неподтверждённые слоты на выбранную дату."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    
+    date_str = callback.data.replace("confirm_day_", "")
+    
+    conn = get_connection()
+    cur = conn.cursor()
+    now_iso = datetime.now().isoformat()
+    
+    cur.execute('''
+        UPDATE slots 
+        SET is_confirmed = 1, updated_at = ?
+        WHERE date = ? AND is_confirmed = 0
+    ''', (now_iso, date_str))
+    
+    confirmed = cur.rowcount
+    
+    cur.execute('''
+        UPDATE slot_batches 
+        SET status = 'confirmed', confirmed_at = ?
+        WHERE status = 'pending'
+    ''', (now_iso,))
+    
+    conn.commit()
+    conn.close()
+    
+    logger.info(f"✅ Подтверждено {confirmed} слотов на {date_str}")
+    
+    await callback.answer(f"✅ Подтверждено {confirmed} слотов на {date_str}!")
+    
+    # Обновляем отображение
+    try:
+        dt = datetime.strptime(date_str, "%d.%m.%Y")
+        day_offset = (dt - datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)).days
+        if 0 <= day_offset < 14:
+            callback.data = f"admin_slots_{day_offset}"
+            await admin_show_slots(callback)
+            return
+    except:
+        pass
+    
+    await admin_slots_menu_callback(callback)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("confirm_slot_"))
+async def admin_confirm_single_slot(callback: types.CallbackQuery):
+    """Подтверждает отдельный слот."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    
+    # Парсим: confirm_slot_25.12.2024_14:00
+    raw = callback.data.replace("confirm_slot_", "")
+    
+    # Разделяем по последнему подчёркиванию, чтобы отделить дату от времени
+    parts = raw.rsplit("_", 1)
+    
+    if len(parts) != 2:
+        await callback.answer("❌ Неверный формат данных.", show_alert=True)
+        logger.error(f"Неверный формат callback: {callback.data}")
+        return
+    
+    date_str = parts[0]  # 25.12.2024
+    time_str = parts[1]  # 14:00
+    
+    conn = get_connection()
+    cur = conn.cursor()
+    now_iso = datetime.now().isoformat()
+    
+    cur.execute('''
+        UPDATE slots 
+        SET is_confirmed = 1, updated_at = ?
+        WHERE date = ? AND time = ? AND is_confirmed = 0
+    ''', (now_iso, date_str, time_str))
+    
+    confirmed = cur.rowcount
+    conn.commit()
+    conn.close()
+    
+    if confirmed:
+        await callback.answer(f"✅ Слот {time_str} подтверждён!")
+    else:
+        await callback.answer("⚠️ Слот уже подтверждён или не найден.", show_alert=True)
+    
+    # Обновляем отображение
+    try:
+        dt = datetime.strptime(date_str, "%d.%m.%Y")
+        day_offset = (dt - datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)).days
+        if 0 <= day_offset < 14:
+            callback.data = f"admin_slots_{day_offset}"
+            await admin_show_slots(callback)
+            return
+    except:
+        pass
+    
+    await admin_slots_menu_callback(callback)
+
+
 @router.callback_query(lambda c: c.data and c.data.startswith("slot_toggle_"))
 async def admin_toggle_slot(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -309,6 +424,11 @@ async def admin_toggle_slot(callback: types.CallbackQuery):
         return
     
     parts = callback.data.replace("slot_toggle_", "").split("_")
+    
+    if len(parts) < 5:
+        await callback.answer("❌ Неверный формат данных.", show_alert=True)
+        return
+    
     date_str = f"{parts[0]}_{parts[1]}_{parts[2]}"
     time_str = f"{parts[3]}:{parts[4]}"
     
@@ -340,6 +460,11 @@ async def admin_slot_info(callback: types.CallbackQuery):
         return
     
     parts = callback.data.replace("slot_info_", "").split("_")
+    
+    if len(parts) < 5:
+        await callback.answer("❌ Неверный формат данных.", show_alert=True)
+        return
+    
     date_str = f"{parts[0]}_{parts[1]}_{parts[2]}"
     time_str = f"{parts[3]}:{parts[4]}"
     
@@ -444,8 +569,7 @@ async def admin_back_to_slots_from_info(callback: types.CallbackQuery):
 async def admin_slot_pending_info(callback: types.CallbackQuery):
     await callback.answer(
         "⏳ Этот слот ещё не подтвержден.\n"
-        "Он станет доступен клиентам после автоматического\n"
-        "или ручного подтверждения (через ~1 час).",
+        "Нажмите «Подтвердить», чтобы сделать его доступным для клиентов.",
         show_alert=True
     )
 

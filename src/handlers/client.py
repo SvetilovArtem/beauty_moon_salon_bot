@@ -175,7 +175,7 @@ async def process_phone(message: types.Message, state: FSMContext):
 
 
 # ============================================================
-# ШАГ 4: ВРЕМЯ (с проверкой доступных слотов)
+# ШАГ 4: ВРЕМЯ (исправлено — остаёмся в состоянии date, если нет слотов)
 # ============================================================
 
 @router.callback_query(BookingStates.date)
@@ -187,20 +187,24 @@ async def process_date(callback: types.CallbackQuery, state: FSMContext):
     
     date_str = date_map.get(callback.data, "Сегодня")
     await state.update_data(date=date_str)
-    await state.set_state(BookingStates.time)
     
     # Проверяем, есть ли доступные слоты на эту дату
     available_slots = get_available_slots(date_str)
     
     if not available_slots:
+        # Остаёмся в состоянии выбора даты, чтобы клиент мог выбрать другую
+        await state.set_state(BookingStates.date)
         await callback.message.edit_text(
             f"📅 Дата: **{date_str}**\n\n"
             "😔 К сожалению, на эту дату нет свободных слотов.\n"
-            "Пожалуйста, выберите другую дату.",
+            "Пожалуйста, выберите другую дату:",
             reply_markup=get_dates_kb()
         )
         await callback.answer()
         return
+    
+    # Если слоты есть — переходим к выбору времени
+    await state.set_state(BookingStates.time)
     
     # Показываем доступные слоты
     await callback.message.edit_text(
@@ -212,7 +216,7 @@ async def process_date(callback: types.CallbackQuery, state: FSMContext):
 
 
 # ============================================================
-# ШАГ 5: ПОДТВЕРЖДЕНИЕ (исправлено)
+# ШАГ 5: ПОДТВЕРЖДЕНИЕ
 # ============================================================
 
 @router.callback_query(BookingStates.time, lambda c: c.data and c.data.startswith("time_"))

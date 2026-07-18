@@ -1,7 +1,8 @@
 import logging
 from datetime import datetime, timedelta
 from aiogram import Router, types, F
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from src.config import config
@@ -43,11 +44,28 @@ async def cmd_all_bookings(message: types.Message):
         return
     
     text = "📊 **Активные записи (последние 30):**\n\n"
-    for b in bookings:
-        text += f"🆔 #{b[0]} | @{b[2] or 'anon'} | {b[3]}\n"
-        text += f"   ✂️ {b[4]} | 📅 {b[5]} {b[6]}\n\n"
+    buttons = []
     
-    await message.answer(text)
+    for b in bookings:
+        booking_id = b[0]
+        username = b[2] or 'anon'
+        phone = b[3]
+        service = b[4]
+        date = b[5]
+        time = b[6]
+        
+        text += f"🆔 #{booking_id} | @{username} | {phone}\n"
+        text += f"   ✂️ {service} | 📅 {date} {time}\n\n"
+        
+        buttons.append([InlineKeyboardButton(
+            text=f"❌ Отклонить запись #{booking_id}",
+            callback_data=f"admin_reject_booking_{booking_id}"
+        )])
+    
+    await message.answer(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
 
 
 @router.message(Command("stats"))
@@ -82,11 +100,28 @@ async def admin_all_bookings(message: types.Message):
         return
     
     text = "📊 **Активные записи (последние 30):**\n\n"
-    for b in bookings:
-        text += f"🆔 #{b[0]} | @{b[2] or 'anon'} | {b[3]}\n"
-        text += f"   ✂️ {b[4]} | 📅 {b[5]} {b[6]}\n\n"
+    buttons = []
     
-    await message.answer(text)
+    for b in bookings:
+        booking_id = b[0]
+        username = b[2] or 'anon'
+        phone = b[3]
+        service = b[4]
+        date = b[5]
+        time = b[6]
+        
+        text += f"🆔 #{booking_id} | @{username} | {phone}\n"
+        text += f"   ✂️ {service} | 📅 {date} {time}\n\n"
+        
+        buttons.append([InlineKeyboardButton(
+            text=f"❌ Отклонить запись #{booking_id}",
+            callback_data=f"admin_reject_booking_{booking_id}"
+        )])
+    
+    await message.answer(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
 
 
 @router.message(F.text.contains("Сегодняшние записи"))
@@ -175,6 +210,105 @@ async def admin_back_to_admin_panel(message: types.Message):
 
 
 # ============================================================
+# ОТКЛОНИТЬ ЗАПИСЬ (НАЧАЛО)
+# ============================================================
+
+@router.callback_query(lambda c: c.data and c.data.startswith("admin_reject_booking_"))
+async def admin_reject_booking_start(callback: types.CallbackQuery, state: FSMContext):
+    """Начинает процесс отклонения записи: просит ввести комментарий."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    
+    booking_id = int(callback.data.replace("admin_reject_booking_", ""))
+    
+    await state.update_data(reject_booking_id=booking_id)
+    await state.set_state("waiting_for_reject_comment")
+    
+    await callback.message.edit_text(
+        f"📝 **Отклонение записи #{booking_id}**\n\n"
+        "Введите причину отклонения (комментарий для клиента):\n"
+        "Например: «Мастер заболел, перенесите запись»\n\n"
+        "Или отправьте «Отмена» чтобы отменить действие."
+    )
+    await callback.answer()
+
+
+# ============================================================
+# ОТКЛОНИТЬ ЗАПИСЬ (ПРИЁМ КОММЕНТАРИЯ)
+# ============================================================
+
+@router.message(F.text, StateFilter("waiting_for_reject_comment"))
+async def admin_reject_booking_comment(message: types.Message, state: FSMContext):
+    """Получает комментарий от админа и отклоняет запись."""
+    if not is_admin(message.from_user.id):
+        return
+    
+    data = await state.get_data()
+    booking_id = data.get('reject_booking_id')
+    
+    if not booking_id:
+        await message.answer("❌ Ошибка: не найдена запись для отклонения.")
+        await state.clear()
+        return
+    
+    if message.text.lower() in ["отмена", "cancel"]:
+        await state.clear()
+        await message.answer("✅ Действие отменено.", reply_markup=admin_menu)
+        return
+    
+    comment = message.text.strip()
+    
+    if len(comment) < 3:
+        await message.answer("⚠️ Комментарий слишком короткий. Напишите хотя бы 3 символа.\n\n"
+                            "Введите причину отклонения или отправьте «Отмена».")
+        return
+    
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute('SELECT user_id, username, service, date, time FROM bookings WHERE id = ?', (booking_id,))
+    row = cur.fetchone()
+    conn.close()
+    
+    if not row:
+        await message.answer(f"❌ Запись #{booking_id} не найдена.")
+        await state.clear()
+        return
+    
+    user_id, username, service, date_str, time_str = row
+    
+    if cancel_booking(booking_id, user_id):
+        await message.answer(
+            f"✅ Запись #{booking_id} отклонена!\n\n"
+            f"👤 Клиент: @{username or 'Не указан'}\n"
+            f"📅 {date_str} в {time_str}\n"
+            f"✂️ {service}\n"
+            f"📝 Причина: {comment}\n\n"
+            f"Слот {time_str} снова свободен."
+        )
+        
+        try:
+            await message.bot.send_message(
+                user_id,
+                f"⚠️ **Ваша запись была отклонена администратором.**\n\n"
+                f"✂️ Услуга: {service}\n"
+                f"📅 Дата: {date_str}\n"
+                f"🕐 Время: {time_str}\n\n"
+                f"📝 **Причина отклонения:**\n{comment}\n\n"
+                f"Пожалуйста, запишитесь на другое время."
+            )
+        except Exception as e:
+            logger.warning(f"Не удалось уведомить клиента {user_id}: {e}")
+            await message.answer("⚠️ Не удалось отправить уведомление клиенту.")
+        
+        await state.clear()
+        await cmd_all_bookings(message)
+    else:
+        await message.answer(f"❌ Не удалось отклонить запись #{booking_id}.")
+        await state.clear()
+
+
+# ============================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ СЛОТОВ
 # ============================================================
 
@@ -188,6 +322,32 @@ def get_admin_slots_date_kb() -> InlineKeyboardMarkup:
             callback_data=f"admin_slots_{i}"
         )])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# ============================================================
+# ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ: ВОЗВРАТ К СЛОТАМ НА ДЕНЬ
+# ============================================================
+
+async def return_to_slots_day(callback: types.CallbackQuery, date_str: str):
+    """Возвращает админа к списку слотов на указанную дату."""
+    try:
+        dt = datetime.strptime(date_str, "%d.%m.%Y")
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        day_offset = (dt - today).days
+        
+        logger.info(f"Возврат к слотам: дата={date_str}, offset={day_offset}")
+        
+        if 0 <= day_offset < 14:
+            new_callback = callback
+            new_callback.data = f"admin_slots_{day_offset}"
+            await admin_show_slots(new_callback)
+            return
+        else:
+            logger.warning(f"День вне диапазона: {day_offset}")
+    except Exception as e:
+        logger.error(f"Ошибка при возврате к слотам: {e}")
+    
+    await admin_slots_menu_callback(callback)
 
 
 # ============================================================
@@ -222,6 +382,10 @@ async def admin_slots_menu_callback(callback: types.CallbackQuery):
     await callback.answer()
 
 
+# ============================================================
+# ОСНОВНОЙ ХЕНДЛЕР: ПОКАЗ СЛОТОВ
+# ============================================================
+
 @router.callback_query(lambda c: c.data and c.data.startswith("admin_slots_") and not c.data.startswith("admin_slots_menu"))
 async def admin_show_slots(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -245,66 +409,74 @@ async def admin_show_slots(callback: types.CallbackQuery):
         await callback.answer()
         return
     
-    # Проверяем, есть ли неподтверждённые слоты на эту дату
     has_pending = any(not slot['is_confirmed'] for slot in slots)
     
     text = f"📅 **{date_str}**\n\n"
     text += "🟢 — свободно | 🔴 — занято | ⚪ — отключено | ⏳ — ожидает\n\n"
     
+    buttons = []
+    
     for slot in slots:
         time = slot['time']
         
         if not slot['is_confirmed']:
-            status = "⏳"
-        elif slot['is_active']:
-            if slot['is_available']:
-                status = "🟢"
+            buttons.append([
+                InlineKeyboardButton(
+                    text=f"⏳ {time}",
+                    callback_data="ignore"
+                ),
+                InlineKeyboardButton(
+                    text="✅ Подтвердить",
+                    callback_data=f"confirm_slot_{date_str}_{time}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отклонить",
+                    callback_data=f"reject_slot_{date_str}_{time}"
+                )
+            ])
+            
+        elif slot['is_confirmed']:
+            if slot['is_active']:
+                booking = has_booking_on_slot(date_str, time)
+                if booking:
+                    buttons.append([
+                        InlineKeyboardButton(
+                            text=f"🔴 {time} — @{booking['username']}",
+                            callback_data="ignore"
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ Отменить запись",
+                            callback_data=f"slot_info_{date_str}_{time}"
+                        )
+                    ])
+                else:
+                    buttons.append([
+                        InlineKeyboardButton(
+                            text=f"🟢 {time}",
+                            callback_data="ignore"
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ Отключить",
+                            callback_data=f"slot_toggle_{date_str}_{time}"
+                        )
+                    ])
             else:
-                status = "🔴"
-                if slot['booking_username']:
-                    status += f" @{slot['booking_username']}"
-        else:
-            status = "⚪"
-        
-        text += f"{status} {time}\n"
+                buttons.append([
+                    InlineKeyboardButton(
+                        text=f"⚪ {time}",
+                        callback_data="ignore"
+                    ),
+                    InlineKeyboardButton(
+                        text="✅ Включить",
+                        callback_data=f"slot_toggle_{date_str}_{time}"
+                    )
+                ])
     
-    # Строим клавиатуру с кнопками управления
-    buttons = []
-    
-    # Если есть неподтверждённые слоты — добавляем кнопку "Подтвердить все"
     if has_pending:
         buttons.append([InlineKeyboardButton(
             text=f"✅ Подтвердить все слоты на {date_str}",
             callback_data=f"confirm_day_{date_str}"
         )])
-    
-    for slot in slots:
-        time = slot['time']
-        
-        if not slot['is_confirmed']:
-            # Неподтверждённый слот — добавляем кнопку "Подтвердить"
-            buttons.append([InlineKeyboardButton(
-                text=f"⏳ {time} — Подтвердить",
-                callback_data=f"confirm_slot_{date_str}_{time}"
-            )])
-        elif slot['is_confirmed']:
-            if slot['is_active']:
-                booking = has_booking_on_slot(date_str, time)
-                if booking:
-                    buttons.append([InlineKeyboardButton(
-                        text=f"🔴 {time} — занят @{booking['username']}",
-                        callback_data=f"slot_info_{date_str}_{time}"
-                    )])
-                else:
-                    buttons.append([InlineKeyboardButton(
-                        text=f"{'🟢' if slot['is_available'] else '🔴'} {time} — {'Отключить' if slot['is_active'] else 'Включить'}",
-                        callback_data=f"slot_toggle_{date_str}_{time}"
-                    )])
-            else:
-                buttons.append([InlineKeyboardButton(
-                    text=f"⚪ {time} — Включить",
-                    callback_data=f"slot_toggle_{date_str}_{time}"
-                )])
     
     buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_slots_menu")])
     
@@ -315,9 +487,12 @@ async def admin_show_slots(callback: types.CallbackQuery):
     await callback.answer()
 
 
+# ============================================================
+# ПОДТВЕРДИТЬ ВСЕ СЛОТЫ НА ДЕНЬ
+# ============================================================
+
 @router.callback_query(lambda c: c.data and c.data.startswith("confirm_day_"))
 async def admin_confirm_day_slots(callback: types.CallbackQuery):
-    """Подтверждает все неподтверждённые слоты на выбранную дату."""
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён.", show_alert=True)
         return
@@ -348,41 +523,28 @@ async def admin_confirm_day_slots(callback: types.CallbackQuery):
     logger.info(f"✅ Подтверждено {confirmed} слотов на {date_str}")
     
     await callback.answer(f"✅ Подтверждено {confirmed} слотов на {date_str}!")
-    
-    # Обновляем отображение
-    try:
-        dt = datetime.strptime(date_str, "%d.%m.%Y")
-        day_offset = (dt - datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)).days
-        if 0 <= day_offset < 14:
-            callback.data = f"admin_slots_{day_offset}"
-            await admin_show_slots(callback)
-            return
-    except:
-        pass
-    
-    await admin_slots_menu_callback(callback)
+    await return_to_slots_day(callback, date_str)
 
+
+# ============================================================
+# ПОДТВЕРДИТЬ ОТДЕЛЬНЫЙ СЛОТ
+# ============================================================
 
 @router.callback_query(lambda c: c.data and c.data.startswith("confirm_slot_"))
 async def admin_confirm_single_slot(callback: types.CallbackQuery):
-    """Подтверждает отдельный слот."""
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён.", show_alert=True)
         return
     
-    # Парсим: confirm_slot_25.12.2024_14:00
     raw = callback.data.replace("confirm_slot_", "")
-    
-    # Разделяем по последнему подчёркиванию, чтобы отделить дату от времени
     parts = raw.rsplit("_", 1)
     
     if len(parts) != 2:
         await callback.answer("❌ Неверный формат данных.", show_alert=True)
-        logger.error(f"Неверный формат callback: {callback.data}")
         return
     
-    date_str = parts[0]  # 25.12.2024
-    time_str = parts[1]  # 14:00
+    date_str = parts[0]
+    time_str = parts[1]
     
     conn = get_connection()
     cur = conn.cursor()
@@ -403,19 +565,49 @@ async def admin_confirm_single_slot(callback: types.CallbackQuery):
     else:
         await callback.answer("⚠️ Слот уже подтверждён или не найден.", show_alert=True)
     
-    # Обновляем отображение
-    try:
-        dt = datetime.strptime(date_str, "%d.%m.%Y")
-        day_offset = (dt - datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)).days
-        if 0 <= day_offset < 14:
-            callback.data = f"admin_slots_{day_offset}"
-            await admin_show_slots(callback)
-            return
-    except:
-        pass
-    
-    await admin_slots_menu_callback(callback)
+    await return_to_slots_day(callback, date_str)
 
+
+# ============================================================
+# ОТКЛОНИТЬ ОТДЕЛЬНЫЙ СЛОТ
+# ============================================================
+
+@router.callback_query(lambda c: c.data and c.data.startswith("reject_slot_"))
+async def admin_reject_single_slot(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    
+    raw = callback.data.replace("reject_slot_", "")
+    parts = raw.rsplit("_", 1)
+    
+    if len(parts) != 2:
+        await callback.answer("❌ Неверный формат данных.", show_alert=True)
+        return
+    
+    date_str = parts[0]
+    time_str = parts[1]
+    
+    toggle_slot_status(date_str, time_str, 'is_active', 0)
+    
+    conn = get_connection()
+    cur = conn.cursor()
+    now_iso = datetime.now().isoformat()
+    cur.execute('''
+        UPDATE slots 
+        SET is_confirmed = 1, updated_at = ?
+        WHERE date = ? AND time = ? AND is_confirmed = 0
+    ''', (now_iso, date_str, time_str))
+    conn.commit()
+    conn.close()
+    
+    await callback.answer(f"❌ Слот {time_str} отклонён!")
+    await return_to_slots_day(callback, date_str)
+
+
+# ============================================================
+# ВКЛЮЧИТЬ/ОТКЛЮЧИТЬ СЛОТ
+# ============================================================
 
 @router.callback_query(lambda c: c.data and c.data.startswith("slot_toggle_"))
 async def admin_toggle_slot(callback: types.CallbackQuery):
@@ -423,14 +615,16 @@ async def admin_toggle_slot(callback: types.CallbackQuery):
         await callback.answer("⛔ Доступ запрещён.", show_alert=True)
         return
     
-    parts = callback.data.replace("slot_toggle_", "").split("_")
+    raw = callback.data.replace("slot_toggle_", "")
+    parts = raw.rsplit("_", 1)
     
-    if len(parts) < 5:
+    if len(parts) != 2:
         await callback.answer("❌ Неверный формат данных.", show_alert=True)
+        logger.error(f"Неверный формат callback: {callback.data}")
         return
     
-    date_str = f"{parts[0]}_{parts[1]}_{parts[2]}"
-    time_str = f"{parts[3]}:{parts[4]}"
+    date_str = parts[0]
+    time_str = parts[1]
     
     booking = has_booking_on_slot(date_str, time_str)
     
@@ -449,9 +643,13 @@ async def admin_toggle_slot(callback: types.CallbackQuery):
             toggle_slot_status(date_str, time_str, 'is_active', new_status)
             break
     
-    await admin_show_slots(callback)
     await callback.answer("✅ Статус слота обновлён!")
+    await return_to_slots_day(callback, date_str)
 
+
+# ============================================================
+# ИНФОРМАЦИЯ О ЗАПИСИ
+# ============================================================
 
 @router.callback_query(lambda c: c.data and c.data.startswith("slot_info_"))
 async def admin_slot_info(callback: types.CallbackQuery):
@@ -499,6 +697,10 @@ async def admin_slot_info(callback: types.CallbackQuery):
     await callback.answer()
 
 
+# ============================================================
+# ОТМЕНИТЬ ЗАПИСЬ КЛИЕНТА
+# ============================================================
+
 @router.callback_query(lambda c: c.data and c.data.startswith("admin_cancel_booking_"))
 async def admin_cancel_booking_by_id(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -544,6 +746,10 @@ async def admin_cancel_booking_by_id(callback: types.CallbackQuery):
         await callback.answer("❌ Не удалось отменить запись.", show_alert=True)
 
 
+# ============================================================
+# ВОЗВРАТ К СЛОТАМ ПОСЛЕ ИНФОРМАЦИИ
+# ============================================================
+
 @router.callback_query(lambda c: c.data and c.data.startswith("admin_slots_back_"))
 async def admin_back_to_slots_from_info(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -551,28 +757,25 @@ async def admin_back_to_slots_from_info(callback: types.CallbackQuery):
         return
     
     date_str = callback.data.replace("admin_slots_back_", "")
-    
-    try:
-        dt = datetime.strptime(date_str, "%d.%m.%Y")
-        day_offset = (dt - datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)).days
-        if 0 <= day_offset < 14:
-            callback.data = f"admin_slots_{day_offset}"
-            await admin_show_slots(callback)
-            return
-    except:
-        pass
-    
-    await admin_slots_menu_callback(callback)
+    await return_to_slots_day(callback, date_str)
 
+
+# ============================================================
+# ИНФОРМАЦИЯ О НЕПОДТВЕРЖДЁННОМ СЛОТЕ
+# ============================================================
 
 @router.callback_query(lambda c: c.data and c.data.startswith("slot_pending_"))
 async def admin_slot_pending_info(callback: types.CallbackQuery):
     await callback.answer(
         "⏳ Этот слот ещё не подтвержден.\n"
-        "Нажмите «Подтвердить», чтобы сделать его доступным для клиентов.",
+        "Нажмите «Подтвердить» или «Отклонить».",
         show_alert=True
     )
 
+
+# ============================================================
+# ПОДТВЕРДИТЬ ВСЕ СЛОТЫ (ИЗ УВЕДОМЛЕНИЯ)
+# ============================================================
 
 @router.callback_query(lambda c: c.data and c.data.startswith("confirm_all_slots_"))
 async def admin_confirm_all_slots(callback: types.CallbackQuery):

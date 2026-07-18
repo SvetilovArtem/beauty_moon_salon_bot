@@ -175,7 +175,7 @@ async def process_phone(message: types.Message, state: FSMContext):
 
 
 # ============================================================
-# ШАГ 4: ВРЕМЯ (исправлено — остаёмся в состоянии date, если нет слотов)
+# ШАГ 4: ВРЕМЯ 
 # ============================================================
 
 @router.callback_query(BookingStates.date)
@@ -203,10 +203,8 @@ async def process_date(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    # Если слоты есть — переходим к выбору времени
     await state.set_state(BookingStates.time)
     
-    # Показываем доступные слоты
     await callback.message.edit_text(
         f"📅 Дата: **{date_str}**\n\n"
         f"🕐 **Выберите удобное время:**",
@@ -258,7 +256,6 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    # confirm_yes
     data = await state.get_data()
     user_id = callback.from_user.id
     username = callback.from_user.username or "Не указан"
@@ -267,7 +264,7 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
     date_str = data.get('date')
     time = data.get('time')
     
-    # Проверяем, что все данные есть
+
     if not all([service, phone, date_str, time]):
         await callback.message.edit_text(
             "❌ Ошибка: не все данные заполнены. Попробуйте записаться заново.",
@@ -277,7 +274,6 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    # Повторно проверяем, что слот ещё свободен
     available_slots = get_available_slots(date_str)
     if time not in available_slots:
         await callback.message.edit_text(
@@ -289,10 +285,10 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    # Сохраняем запись
+
     booking_id = save_booking(user_id, username, phone, service, date_str, time)
     
-    # Сообщение клиенту
+
     await callback.message.edit_text(
         f"✅ **Вы успешно записаны!**\n\n"
         f"✂️ Услуга: {service}\n"
@@ -306,7 +302,7 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
         reply_markup=None
     )
     
-    # Уведомление всем админам
+
     for admin_id in config.ADMIN_IDS:
         try:
             await callback.bot.send_message(
@@ -325,7 +321,6 @@ async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
     
-    # Возвращаем главное меню
     await callback.bot.send_message(
         callback.from_user.id,
         "Главное меню:",
